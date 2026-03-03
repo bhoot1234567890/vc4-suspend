@@ -94,8 +94,8 @@ by writing the VPU resume code that Broadcom never shipped.
 ### Clone
 
 ```bash
-git clone --recurse-submodules https://github.com/noscrubs-dev/rpi-firmware.git
-cd rpi-firmware
+git clone --recurse-submodules https://github.com/bhoot1234567890/vc4-suspend.git
+cd vc4-suspend
 ```
 
 If you already cloned without `--recurse-submodules`:
@@ -444,6 +444,16 @@ GPIO3 rising edge fires IC0 interrupt -> VPU wakes from `sleep`
 
 ## QEMU / Cross-Architecture
 
+### Verified Platforms
+
+| Host | Method | Status | bootcode.bin |
+|------|--------|--------|--------------|
+| Apple Silicon (arm64) | Docker native | ✅ Works | 109 KB |
+| Apple Silicon (arm64) | Docker + Rosetta 2 (x86_64) | ✅ Works | 102 KB |
+| x86_64 Linux | Docker native | ✅ Works | 102 KB |
+
+The size difference (109 vs 102 KB) is due to different toolchain versions producing slightly different object code.
+
 ### Docker on Apple Silicon (arm64 host)
 
 No special setup. Docker Desktop on Apple Silicon runs arm64 Linux containers
@@ -452,6 +462,17 @@ natively with near-native performance:
 ```bash
 docker build -t rpi-firmware .
 ```
+
+**Nested emulation (optional):** You can also build via Rosetta 2 emulation
+to test x86_64 compatibility:
+
+```bash
+# Run x86_64 Debian container via Rosetta 2, then build
+docker run --platform linux/amd64 -v "$(pwd):/src" -w /src debian:bookworm-slim \
+  bash -c "apt-get update && apt-get install -y build-essential git ... && make"
+```
+
+Verified: ARM64 → Rosetta 2 → x86_64 → vc4-elf-gcc → VC4 firmware works.
 
 ### Docker on x86_64 (Intel/AMD host)
 
