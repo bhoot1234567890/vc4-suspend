@@ -1,0 +1,9 @@
+# Don't send the local macOS toolchain to Docker (it builds its own)
+toolchain/
+build/
+**/build/
+.git
+docs/
+scripts/
+sd-card/
+*.md

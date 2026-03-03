@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+**/build/
+*.o
+*.a
+*.elf
+*.bin
+*.map
+
+# Local toolchain (built via scripts/setup-toolchain.sh or Docker)
+toolchain/
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Docker build logs
+*.log
+
+# Temporary files
+/tmp/
