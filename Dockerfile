@@ -52,6 +52,8 @@ FROM debian:bookworm-slim AS firmware
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc-arm-none-eabi libnewlib-arm-none-eabi \
+    libstdc++-arm-none-eabi-dev \
+    libstdc++-arm-none-eabi-newlib \
     && rm -rf /var/lib/apt/lists/*
 
 # gsed compatibility: upstream Makefiles use gsed (macOS patch).
@@ -74,40 +76,46 @@ COPY src/ src/
 # --- Patch Makefiles for Docker build ---
 # 1) Use -include (dash) so missing .d files don't error on clean builds
 # 2) Add include/library paths for our installed deps
+# 3) Replace -lstdc++ with full path (workaround for linker not finding it with -L)
+# 4) Fix case sensitivity: otp_asm.S -> otp_asm.s (file is lowercase on disk)
+# 5) Add .s.o rule for lowercase assembly files (Linux is case-sensitive)
+# 6) Add uart_wrappers.o to SUSPEND_OBJ
 RUN sed -i \
       -e 's/^include \$(OBJ/-include $(OBJ/' \
       -e 's|-I../ -I./|-I../ -I/opt/deps/arm/include -I./|' \
       -e 's|LINKFLAGS = |LINKFLAGS = -L/opt/deps/arm/lib |' \
+      -e 's/-lstdc++/\/usr\/lib\/arm-none-eabi\/lib\/arm\/v5te\/softfp\/libstdc++.a/' \
       upstream/arm_chainloader/Makefile && \
     sed -i \
       -e 's/^include \$(BASE_OBJ/-include $(BASE_OBJ/' \
       -e 's|-I./vc4_include/ -I./|-I./vc4_include/ -I/opt/deps/vc4/include -I./|' \
       -e 's|LINKFLAGS = |LINKFLAGS = -L/opt/deps/vc4/lib |' \
+      -e 's/otp_asm\.S/otp_asm.s/' \
+      -e 's|SUSPEND_OBJ := ../../build/suspend.o ../../build/resume.o ../../build/boot_suspend_hook.o|SUSPEND_OBJ := ../../build/suspend.o ../../build/resume.o ../../build/boot_suspend_hook.o ../../build/uart_wrappers.o|' \
       upstream/firmware/Makefile && \
+    printf 'build/%%.o: %%.s\n\t$(CREATE_SUBDIR)\n\t@echo CC $@\n\t$(CC) $(ASFLAGS) $< -o $@\n' >> upstream/firmware/Makefile && \
     echo 'Makefiles patched'
 
 # --- Build libcommon.a (vc4, for firmware) ---
 RUN cd upstream/common && \
-    (CC=vc4-elf-gcc AR=vc4-elf-ar BAREMETAL=1 make libcommon.a > /tmp/build.log 2>&1 || \
+    (CC=vc4-elf-gcc CXX=vc4-elf-g++ AR=vc4-elf-ar BAREMETAL=1 make libcommon.a > /tmp/build.log 2>&1 || \
      (echo '=== libcommon vc4 FAILED ===' && tail -20 /tmp/build.log && exit 1)) && \
     mkdir -p /opt/deps/vc4/include /opt/deps/vc4/lib && \
     cp libcommon.a /opt/deps/vc4/lib/ && \
     cp -r include/* /opt/deps/vc4/include/ && \
     cp hardware.h /opt/deps/vc4/include/ && \
     cp -r broadcom /opt/deps/vc4/include/ && \
+    cp -r ../notc/include/* /opt/deps/vc4/include/ && \
     echo 'libcommon (vc4) OK'
 
-# --- Build libcommon.a (arm, for chainloader) ---
-# rm old vc4 objects first (no clean target in upstream Makefile)
-RUN cd upstream/common && rm -f *.o libcommon.a && \
-    (CC=arm-none-eabi-gcc AR=arm-none-eabi-ar BAREMETAL=1 targetArch=arm32 make libcommon.a > /tmp/build.log 2>&1 || \
-     (echo '=== libcommon arm FAILED ===' && tail -20 /tmp/build.log && exit 1)) && \
-    mkdir -p /opt/deps/arm/include /opt/deps/arm/lib && \
-    cp libcommon.a /opt/deps/arm/lib/ && \
-    cp -r include/* /opt/deps/arm/include/ && \
-    cp hardware.h /opt/deps/arm/include/ && \
-    cp -r broadcom /opt/deps/arm/include/ && \
-    echo 'libcommon (arm) OK'
+# --- Build libtlsf.a (arm) FIRST — needed by libcommon ---
+RUN mkdir -p /opt/deps/arm/include/tlsf /opt/deps/arm/lib && \
+    cd upstream/tlsf && \
+    (CC=arm-none-eabi-gcc AR=arm-none-eabi-ar make libtlsf.a > /tmp/build.log 2>&1 || \
+     (echo '=== libtlsf FAILED ===' && tail -20 /tmp/build.log && exit 1)) && \
+    cp libtlsf.a /opt/deps/arm/lib/ && \
+    cp tlsf.h /opt/deps/arm/include/tlsf/ && \
+    echo 'libtlsf OK'
 
 # --- Build libnotc.a (arm) ---
 RUN cd upstream/notc && \
@@ -116,30 +124,46 @@ RUN cd upstream/notc && \
     cp libnotc.a /opt/deps/arm/lib/ && \
     echo 'libnotc OK'
 
-# --- Build libtlsf.a (arm) ---
-RUN cd upstream/tlsf && \
-    (CC=arm-none-eabi-gcc AR=arm-none-eabi-ar make libtlsf.a > /tmp/build.log 2>&1 || \
-     (echo '=== libtlsf FAILED ===' && tail -20 /tmp/build.log && exit 1)) && \
-    cp libtlsf.a /opt/deps/arm/lib/ && \
-    echo 'libtlsf OK'
+# --- Build libcommon.a (arm, for chainloader) ---
+# Depends on tlsf headers, which are now installed
+# Patch Makefile to add include path for tlsf
+RUN cd upstream/common && \
+    sed -i 's|^CFLAGS = -Ilib|CFLAGS = -I/opt/deps/arm/include -Ilib|' Makefile && \
+    rm -f *.o libcommon.a && \
+    (CC=arm-none-eabi-gcc CXX=arm-none-eabi-g++ AR=arm-none-eabi-ar \
+     BAREMETAL=1 targetArch=arm32 make libcommon.a > /tmp/build.log 2>&1 || \
+     (echo '=== libcommon arm FAILED ===' && tail -20 /tmp/build.log && exit 1)) && \
+    cp libcommon.a /opt/deps/arm/lib/ && \
+    cp -r include/* /opt/deps/arm/include/ && \
+    cp hardware.h /opt/deps/arm/include/ && \
+    cp -r broadcom /opt/deps/arm/include/ && \
+    echo 'libcommon (arm) OK'
 
 # --- Build our suspend objects ---
 RUN mkdir -p build && \
     vc4-elf-gcc -nostdlib -D__VIDEOCORE4__ \
       -Iupstream/vc4_include -Iupstream/firmware -Isrc \
-      -I/opt/deps/vc4/include \
+      -I/opt/deps/vc4/include -Iupstream/notc/include \
       -std=c11 -Wall -Werror -O2 -fno-builtin \
       -c src/suspend.c -o build/suspend.o && \
     vc4-elf-gcc -D__VIDEOCORE4__ -Iupstream/vc4_include \
       -c src/resume.S -o build/resume.o && \
     vc4-elf-gcc -nostdlib -D__VIDEOCORE4__ \
       -Iupstream/vc4_include -Iupstream/firmware -Isrc \
-      -I/opt/deps/vc4/include \
+      -I/opt/deps/vc4/include -Iupstream/notc/include \
       -std=c11 -Wall -Werror -O2 -fno-builtin \
       -c src/boot_suspend_hook.c -o build/boot_suspend_hook.o && \
+    vc4-elf-gcc -nostdlib -D__VIDEOCORE4__ \
+      -Iupstream/vc4_include -Iupstream/firmware -Isrc \
+      -I/opt/deps/vc4/include -Iupstream/notc/include \
+      -std=c11 -Wall -Werror -O2 -fno-builtin \
+      -c src/uart_wrappers.c -o build/uart_wrappers.o && \
     echo 'suspend objects OK'
 
 # --- Build arm_chainloader ---
+# Debug: verify libstdc++ exists before building
+RUN ls -la /usr/lib/arm-none-eabi/lib/arm/v5te/softfp/libstdc++.a && \
+    echo 'libstdc++.a found'
 RUN cd upstream/arm_chainloader && \
     (CC=arm-none-eabi-gcc \
      CXX=arm-none-eabi-g++ \
@@ -152,6 +176,7 @@ RUN cd upstream/arm_chainloader && \
 
 # --- Build firmware → bootcode.bin ---
 RUN cd upstream/firmware && \
+    make clean && \
     mkdir -p arm_chainloader/build && \
     cp ../arm_chainloader/build/arm_chainloader.bin arm_chainloader/build/ && \
     (CC=vc4-elf-gcc \
