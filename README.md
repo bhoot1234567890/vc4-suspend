@@ -1,95 +1,40 @@
-# rpi-firmware — VPU Suspend-to-RAM for Raspberry Pi Zero 2W
+# vc4-suspend
 
-Custom VideoCore IV firmware that adds true suspend-to-RAM with SDRAM
-self-refresh to the Raspberry Pi. Based on
-[librerpi/rpi-open-firmware](https://github.com/librerpi/rpi-open-firmware).
+> DIY suspend-to-RAM firmware for the Raspberry Pi Zero 2W, written in custom VideoCore IV (VC4) VPU code.
 
-The stock Pi firmware has no suspend support. The VPU halt loop draws 22–70 mA.
-External MOSFET switching gets 0 mA but requires a full 15–25 s cold boot.
+[![Platform](https://img.shields.io/static/v1?label=Platform&message=Raspberry%20Pi%20Zero%202W&color=c51a4a)](#)
+[![Target](https://img.shields.io/static/v1?label=Target&message=VideoCore%20IV%20VPU&color=blue)](#)
+[![Status](https://img.shields.io/static/v1?label=Status&message=code-complete%20%2F%20unverified%20on%20HW&color=orange)](#-status)
+[![Languages](https://img.shields.io/github/languages/top/bhoot1234567890/vc4-suspend)](https://github.com/bhoot1234567890/vc4-suspend)
+[![Last commit](https://img.shields.io/github/last-commit/bhoot1234567890/vc4-suspend)](https://github.com/bhoot1234567890/vc4-suspend)
 
-This project targets the middle ground: **~2–5 mA suspend with sub-second wake**,
-by writing the VPU resume code that Broadcom never shipped.
+The stock Raspberry Pi firmware has no suspend support. The GPU's VPU halt loop still draws **22–70 mA**, and the only way to reach ~0 mA today is external MOSFET power-cutoff — which forces a **15–25 s cold boot** on wake.
 
-## Status
+`vc4-suspend` targets the middle ground that Broadcom never shipped: **~2–5 mA suspend-to-RAM with sub-second wake.** It does so by extending the open-source [`librerpi/rpi-open-firmware`](https://github.com/librerpi/rpi-open-firmware) bootcode with hand-written VPU code that puts SDRAM into self-refresh, power-gates the ARM cores, halts the VPU on a `sleep` instruction, and reverses the whole sequence on a GPIO3 wake — restoring registers and resuming without a reboot.
 
-**Phase 0 — Code complete. All objects compile clean. Awaiting first hardware boot.**
+> [!WARNING]
+> This is a low-level hardware experiment. **No hardware boot has been performed yet** — all power/timing figures above are design targets, not measurements. All code compiles clean under `-Wall -Werror`; nothing has been validated on a live Pi.
 
-| Metric | Value |
-|--------|-------|
-| Source files | 5 (suspend.c, resume.S, state.h, boot_suspend_hook.c/h) |
-| Total lines | ~1,920 |
-| VC4 instructions | 855 |
-| Register bugs found & fixed | 22 |
-| Compiler flags | `-Wall -Werror` (clean) |
-| External audit issues | 20 identified, all software-fixable resolved |
+---
 
-## Table of Contents
+## ✨ Features
 
-- [Architecture](#architecture)
-- [Getting Started](#getting-started)
-  - [Prerequisites](#prerequisites)
-  - [Option A: Docker Build (recommended)](#option-a-docker-build-recommended)
-  - [Option B: Native Build (macOS / Linux)](#option-b-native-build-macos--linux)
-- [Flashing & Hardware Setup](#flashing--hardware-setup)
-- [Project Roadmap](#project-roadmap)
-- [Directory Structure](#directory-structure)
-- [Source Files](#source-files)
-- [How It Works](#how-it-works)
-- [QEMU / Cross-Architecture](#qemu--cross-architecture)
-- [Docs](#docs)
-- [References](#references)
-- [License](#license)
+- **True suspend-to-RAM on the VPU** — SDRAM enters JEDEC self-refresh, the DDR PLL powers down, and the VPU halts on its `sleep` instruction until a GPIO3 interrupt fires.
+- **Sub-second, reboot-free wake** — a hand-written assembly resume path relocks the PLL, re-calibrates the PHY (DLL restart + ZQ recal), restores all saved state, and warm-boots the ARM core in place.
+- **Atomic register save/restore** — `_save_vpu_regs` (VC4 assembly) captures r2–r31 plus SR/PC/SP/LR without a C prologue clobbering them; 12 `_Static_assert` offset checks lock the C struct to the assembly constants.
+- **Self-checking SDRAM bring-up** — self-refresh exit runs an 8-pattern × 64-word integrity test before handing control back, so a flaky restore fails loudly instead of silently corrupting RAM.
+- **Builds reproducibly anywhere Docker runs** — multi-stage Dockerfile builds the `vc4-elf-gcc` toolchain from source, then the firmware. No host compiler setup required.
+- **Documented to the register bit** — `docs/register-map.md` cross-checks every address against Broadcom's auto-generated headers and records ~22 register corrections found along the way.
 
-## Architecture
+---
 
-```
-+-----------------------------------------------------+
-|                   SD Card (FAT32)                    |
-|  bootcode.bin <- our custom VPU firmware             |
-|  kernel.img   <- stock Linux kernel                  |
-|  config.txt   <- minimal boot config                 |
-+----------------------+------------------------------+
-                       | loaded by mask ROM
-+----------------------v------------------------------+
-|              VPU Firmware (this project)             |
-|                                                      |
-|  start.S                -> vector table, entry point |
-|  romstage.c             -> early init + sdram_init() |
-|  boot_suspend_hook.c *  -> resume check (pre-SDRAM)  |
-|                           + suspend trigger (post-ARM)|
-|  sdram.c                -> LPDDR2 PLL, PHY, timing   |
-|  suspend.c           *  -> save state, self-refresh, |
-|                           ARM power-off, VPU sleep   |
-|  resume.S            *  -> wake handler, PLL relock, |
-|                           state restore, ARM reboot  |
-|  arm_monitor.c          -> mailbox IPC with Linux    |
-|                                                      |
-|  arm_chainloader/       -> ARM: eMMC, FAT, load kern |
-|                                                      |
-|  Boot flow:                                          |
-|    ROM -> start.S -> _main()                         |
-|      -> check_resume_from_suspend() *                |
-|        +-- resume? -> jump to resume_entry -> restore|
-|        +-- cold boot -> sdram_init -> ARM boot       |
-|      -> enter_suspend_mode() * (when triggered)      |
-|        -> suspend_enter() -> save -> sleep -> wake   |
-+----------------------+------------------------------+
-                       | boots
-+----------------------v------------------------------+
-|              Linux (headless, minimal)               |
-|  suspend trigger: echo mem > /sys/power/state        |
-|  OR: custom ioctl / mailbox message to VPU           |
-+-----------------------------------------------------+
-```
-
-## Getting Started
+## 📦 Installation
 
 ### Prerequisites
 
-- **Docker Desktop** (recommended) — or native toolchains (see below)
+- **Docker** (recommended path), **or** a native Linux/macOS host
 - **Git** with submodule support
-- **A Raspberry Pi Zero 2W** (for flashing/testing)
-- **USB-UART cable (3.3 V TTL)** — CP2102 or FTDI. **Must be 3.3 V, not 5 V!**
+- To *test on hardware*: a **Raspberry Pi Zero 2W**, a micro-SD card, and a **3.3 V TTL USB-UART cable** (CP2102/FTDI — **must be 3.3 V, not 5 V**)
 
 ### Clone
 
@@ -98,444 +43,221 @@ git clone --recurse-submodules https://github.com/bhoot1234567890/vc4-suspend.gi
 cd vc4-suspend
 ```
 
-If you already cloned without `--recurse-submodules`:
+If you cloned without submodules:
 
 ```bash
 git submodule update --init --recursive
 ```
 
----
+### Option A — Docker build (recommended)
 
-### Option A: Docker Build (recommended)
-
-The Docker build is fully self-contained. It builds the vc4-elf cross-compiler
-toolchain from source in stage 1 (cached after first run), then compiles all
-libraries and firmware in stage 2.
-
-**On Apple Silicon macOS:** Docker runs arm64 Linux containers natively — no
-QEMU or emulation overhead.
-
-**On x86_64:** Works identically — both compilers are cross-compilers that run
-on the host and emit code for vc4/arm targets. See
-[QEMU / Cross-Architecture](#qemu--cross-architecture) for details.
+Fully self-contained. Stage 1 builds `vc4-elf-gcc` from source (cached after the first run); stage 2 compiles the libraries, the ARM chainloader, and finally `bootcode.bin`.
 
 ```bash
-# Build the firmware image (~30 min first time, ~2 min after toolchain cached)
-docker build -t rpi-firmware .
-
-# Extract bootcode.bin to build/
-mkdir -p build
-docker run --rm -v "$(pwd)/build:/out" rpi-firmware
-ls -la build/bootcode.bin
-```
-
-Or use the Makefile shortcut:
-
-```bash
+# ~30–60 min the first time (toolchain build), ~2 min after it's cached
 make docker-build
 ```
 
-**What the Docker build does:**
+Output lands at `build/bootcode.bin` (~102 KB on x86_64 / ~109 KB on arm64).
 
-1. **Stage 1 (toolchain)** — Clones [itszor/vc4-toolchain](https://github.com/itszor/vc4-toolchain),
-   applies build flags (`--disable-werror --disable-bootstrap`), builds `vc4-elf-gcc`.
-   This layer is cached by Docker after the first build.
-
-2. **Stage 2 (firmware)** — Installs `gcc-arm-none-eabi` from Debian, copies the vc4
-   toolchain from stage 1, then builds:
-   - `libcommon.a` (vc4 + arm targets)
-   - `libnotc.a`, `libtlsf.a` (arm target)
-   - Our suspend objects (`suspend.o`, `resume.o`, `boot_suspend_hook.o`)
-   - `arm_chainloader.bin` (ARM bare-metal bootloader)
-   - `bootcode.bin` (final firmware with suspend support)
-
----
-
-### Option B: Native Build (macOS / Linux)
-
-#### 1. Build the VC4 Toolchain
+<details><summary>Equivalent raw <code>docker</code> commands</summary>
 
 ```bash
-./scripts/setup-toolchain.sh
-# Installs to toolchain/vc4-toolchain/prefix/bin/vc4-elf-*
-# Takes 30-60 min. Includes Apple Silicon patches on macOS.
+docker build -t rpi-firmware .
+mkdir -p build
+docker run --rm -v "$(pwd)/build:/out" rpi-firmware
 ```
 
-#### 2. Install ARM Bare-Metal Toolchain
+</details>
+
+### Option B — Native build (macOS / Linux)
+
+1. Install the ARM bare-metal toolchain:
 
 ```bash
-# macOS
+# macOS (Homebrew)
 brew install arm-none-eabi-gcc
 
-# Debian/Ubuntu
+# Debian / Ubuntu
 sudo apt-get install gcc-arm-none-eabi libnewlib-arm-none-eabi
-
-# Arch
-sudo pacman -S arm-none-eabi-gcc arm-none-eabi-newlib
 ```
 
-#### 3. Build
+2. Build the VC4 toolchain and clone upstream (one-time):
+
+```bash
+make setup
+```
+
+3. Build the firmware:
 
 ```bash
 make
-# Output: build/bootcode.bin
+# -> build/bootcode.bin
 ```
 
 ---
 
-## Flashing & Hardware Setup
+## 🚀 Usage
 
-### Hardware Required
+The firmware replaces the stock `bootcode.bin` on a FAT32 boot partition.
 
-| Item | Why | ~Cost |
-|------|-----|-------|
-| **USB-UART cable (3.3 V TTL)** | Only way to see VPU firmware output. MUST be 3.3 V! | $8-12 |
-| Pi Zero 2W | Target board | - |
-| Micro SD card (8 GB+) | bootcode.bin + kernel | $5 |
-| USB power meter (INA219) | Measure current at each suspend stage | $10-15 |
-| Breadboard + jumpers | UART + GPIO3 wake button | $5 |
-| Tactile push button | GPIO3 wake trigger for testing | $1 |
-
-### UART Wiring
-
-```
-Pi Zero 2W Header        USB-UART Cable
------------------         --------------
-Pin 6  (GND)       ----- GND (black)
-Pin 8  (GPIO14/TX) ----- RX  (white/yellow)
-Pin 10 (GPIO15/RX) ----- TX  (green)
-
-WARNING: DO NOT connect the 5V/VCC wire from the UART cable!
-         Power the Pi from its own USB port.
-
-Serial settings: 115200 baud, 8N1, no flow control
-```
-
-### GPIO3 Wake Button
-
-```
-Pi Zero 2W Header
------------------
-Pin 5  (GPIO3/SCL) --+
-                     +-- Tactile button -- Pin 9 (GND)
-                     |
-         (internal pull-up; button pulls LOW->HIGH edge to wake)
-```
-
-### SD Card Layout
-
-```
-/boot/ (FAT32)
-+-- bootcode.bin    <- from build/ (our firmware)
-+-- kernel.img      <- stock Raspberry Pi OS kernel
-+-- config.txt      <- see sd-card/config.txt
-+-- cmdline.txt     <- see sd-card/cmdline.txt
-```
-
-Flash with:
+### 1. Flash to the SD card
 
 ```bash
-make flash SD=/Volumes/boot    # macOS
-make flash SD=/mnt/sdcard       # Linux
-# or
-./scripts/flash-sd.sh /path/to/sd
+make flash SD=/Volumes/boot      # macOS
+make flash SD=/mnt/sdcard        # Linux
 ```
 
-Connect UART and boot:
+This copies `build/bootcode.bin`, `sd-card/config.txt`, and `sd-card/cmdline.txt` onto the card.
+
+### 2. Wire the UART console
+
+```
+Pi Zero 2W                 USB-UART cable
+Pin 6  (GND)       ─────── GND
+Pin 8  (GPIO14 TX) ─────── RX
+Pin 10 (GPIO15 RX) ─────── TX
+```
+
+> [!WARNING]
+> Do **not** connect the UART cable's VCC/5V wire. Power the Pi from its own USB port only.
+
+### 3. Wire a GPIO3 wake button
+
+```
+Pin 5 (GPIO3) ──[ tactile button ]── Pin 9 (GND)
+```
+
+An internal pull-up is configured in firmware; pressing the button produces the rising edge that wakes the VPU.
+
+### 4. Open the console and boot
 
 ```bash
-make monitor
-# Insert SD into Pi and power on - firmware output on serial console
+make monitor      # 115200 baud, 8N1, no flow control
+```
+
+Insert the SD card and power on the Pi. Firmware log output appears on the serial console. Because **no hardware boot has been run yet**, the suspend/resume path is exercised only by the in-tree unit tests (`src/tests/`) until first silicon bring-up.
+
+### Build / flash targets
+
+| Command | What it does |
+|---|---|
+| `make docker-build` | Build `bootcode.bin` in Docker (recommended) |
+| `make setup` | First-time native setup: clone upstream + build VC4 toolchain |
+| `make` | Build `bootcode.bin` natively (requires toolchains) |
+| `make suspend-objs` | Compile just the suspend module objects |
+| `make flash SD=<path>` | Copy `bootcode.bin` + config to a mounted SD card |
+| `make monitor` | Attach to the Pi UART console |
+| `make test-sdram` · `test-state` · `test-gpio3` | Build the in-tree VC4 unit tests |
+| `make clean` | Remove build artifacts |
+
+---
+
+## ⚙️ Configuration
+
+Runtime behaviour is driven by two files copied onto the SD card:
+
+| File | Purpose |
+|---|---|
+| [`sd-card/config.txt`](sd-card/config.txt) | Minimal Pi boot config — disables Bluetooth/Wi-Fi, sets `gpu_mem=16`, enables UART. Replaces the stock `start.elf` flow. |
+| [`sd-card/cmdline.txt`](sd-card/cmdline.txt) | Kernel command line. Only relevant once Linux integration (Phase 6) lands; unused for bare-metal testing today. |
+
+The VC4 toolchain and upstream sources live in `toolchain/` and `upstream/` respectively (both gitignored / gitmodules).
+
+---
+
+## 🧱 How it works
+
+`vc4-suspend` plugs two hooks into rpi-open-firmware's `_main()` boot path: an early `check_resume_from_suspend()` (run *before* `sdram_init()`) and a late `enter_suspend_mode()` (run *after* platform init). Together they implement the full suspend → wake cycle below.
+
+```mermaid
+flowchart TD
+    A[Linux / test trigger] --> B["enter_suspend_mode<br/>boot_suspend_hook.c"]
+    B --> C["suspend_enter<br/>suspend.c"]
+    C --> D["1. Save VPU regs<br/>_save_vpu_regs (resume.S)"]
+    D --> E["2. Save peripherals<br/>PLL · GPIO · IC0/IC1 · SDRAM cfg"]
+    E --> F["3. Power-gate ARM<br/>PM_PROC = PM_PASSWORD"]
+    F --> G["4. SDRAM self-refresh<br/>STBY → clock gate → PLL down"]
+    G --> H["5. Gate clocks · lower VPU clock"]
+    H --> I["6. Arm GPIO3 wake<br/>rising-edge → VPU IC0"]
+    I --> J["7. VPU 'sleep'<br/>halt until interrupt (~2–5 mA target)"]
+
+    J -. GPIO3 rising edge .-> K[IC0 interrupt wakes VPU]
+    K --> L["sdram_exit_selfrefresh<br/>PLL relock · DLL kick · ZQ recal<br/>8-pattern integrity test"]
+    L --> M["Restore peripherals"]
+    M --> N["Power-on ARM<br/>POWUP→POWOK→ISPOW→MEMREP→…"]
+    N --> O["Restore VPU regs · return to caller"]
+```
+
+The **primary** resume path is the one above — the VPU never actually resets, so it continues straight through C code. `resume.S` is the **secondary** path: it handles a hard VPU reset by validating a magic-numbered state blob saved at a fixed SDRAM address (`0x1FF00000`, just under the 512 MB top) and restoring registers from scratch.
+
+For the bit-level sequences (self-refresh entry/exit, PLL relock retries, PM_PROC state machine), see the deep-dive docs linked under [📚 Docs](#-docs).
+
+### Project layout
+
+```
+vc4-suspend/
+├── src/                      # our suspend-to-RAM implementation
+│   ├── suspend.c             # full suspend orchestration        (1240 lines)
+│   ├── resume.S              # atomic reg save + reset-resume     (306 lines)
+│   ├── state.h               # state struct + 12 offset asserts   (216 lines)
+│   ├── boot_suspend_hook.c   # boot-path integration hooks        (140 lines)
+│   ├── boot_suspend_hook.h
+│   └── tests/                # in-tree VC4 unit tests
+├── upstream/                 # submodule: librerpi/rpi-open-firmware
+├── scripts/                  # toolchain setup, build, flash, serial monitor
+├── sd-card/                  # config.txt + cmdline.txt for the boot partition
+├── docs/                     # journal, register map, SDRAM flow walkthroughs
+├── Dockerfile                # multi-stage: vc4 toolchain → bootcode.bin
+└── Makefile                  # build orchestration (docker + native)
 ```
 
 ---
 
-## Project Roadmap
+## 📚 Docs
 
-### Phase 0 - Environment & Toolchain (done)
-- [x] Build VC4 cross-compiler (8 patches for Apple Silicon)
-- [x] Clone rpi-open-firmware as submodule
-- [x] Docker build system
-- [ ] First hardware boot via UART
+Deep hardware detail lives in [`docs/`](docs/) rather than here:
 
-### Phase 1 - Understand Boot Flow (done)
-- [x] Trace start.S -> romstage.c -> sdram_init -> ARM boot
-- [x] Annotate sdram.c with LPDDR2 spec references
-- [x] Map PLL + clock tree registers
-- [x] Document power domain registers
-- [x] Identify GPIO3 -> VPU IC0 interrupt path
-
-### Phase 2 - SDRAM Self-Refresh (code complete)
-- [x] Enter SDRAM standby + clock gate + PLL power-down
-- [x] Exit: PLL relock (3 retries) + DLL kick + ZQ recal
-- [x] SDRAM pattern test (8 patterns x 64 words)
-- [ ] Measure current at each stage
-
-### Phase 3 - VPU State Save/Restore (code complete)
-- [x] Save scalar registers r0-r31 (assembly)
-- [x] Save/restore IC0, IC1, GPIO, PLL state
-- [x] 12 compile-time offset assertions
-- [ ] Hardware verify: registers match after restore
-
-### Phase 4 - GPIO3 Wake (code complete)
-- [x] GPIO3 rising-edge + VPU IC0 routing
-- [x] VPU `sleep` instruction (halt until interrupt)
-- [x] Reduce VPU clock + gate unnecessary PLLs
-- [ ] Measure quiescent current
-
-### Phase 5 - Full Suspend/Resume (code complete)
-- [x] save -> self-refresh -> ARM power-off -> VPU sleep
-- [x] wake -> PLL relock -> SDRAM restore -> ARM reboot
-- [x] Boot integration hooks in romstage.c
-- [ ] End-to-end timing measurements
-- [ ] 100-cycle reliability test
-
-### Phase 6 - Linux Integration (stretch)
-- [ ] Custom mailbox message: Linux -> VPU "suspend now"
-- [ ] VPU waits for ARM halt, then suspends
-- [ ] On resume: warm-boot ARM with preserved SDRAM
+- **[docs/JOURNAL.md](docs/JOURNAL.md)** — chronological experiment log: every session, discovery, and bug.
+- **[docs/register-map.md](docs/register-map.md)** — annotated BCM2835/BCM2710 register map for every domain touched (GPIO, VPU IC0/IC1, SDRAM controller + PHY, clock manager, power management, ARM control). Records ~22 register corrections verified against Broadcom's auto-generated headers.
+- **[docs/sdram-init-flow.md](docs/sdram-init-flow.md)** — step-by-step walkthrough of upstream `sdram.c`, annotated with exactly what self-refresh *entry* and *exit* need versus a cold boot.
 
 ---
 
-## Directory Structure
+## ⚠️ Status
 
-```
-rpi-firmware/
-+-- README.md                  <- this file
-+-- Makefile                   <- build orchestration (native + docker)
-+-- Dockerfile                 <- multi-stage: vc4 toolchain + firmware
-+-- .dockerignore
-+-- .gitmodules                <- submodule: rpi-open-firmware
-|
-+-- src/                       <- our suspend-to-RAM implementation
-|   +-- suspend.c              <- SDRAM self-refresh, ARM power-gate, VPU sleep (1240 lines)
-|   +-- resume.S               <- VPU wake handler + atomic register save (306 lines)
-|   +-- state.h                <- state struct + 12 compile-time assertions (216 lines)
-|   +-- boot_suspend_hook.c    <- boot integration hooks (140 lines)
-|   +-- boot_suspend_hook.h    <- header with integration instructions
-|   +-- tests/
-|       +-- test_sdram_selfrefresh.c
-|       +-- test_state_save.c
-|       +-- test_gpio3_wake.c
-|
-+-- upstream/                  <- git submodule: librerpi/rpi-open-firmware
-|   +-- firmware/              <- VPU firmware (start.S, romstage.c, sdram.c, ...)
-|   +-- arm_chainloader/       <- ARM bootloader (loads kernel from SD)
-|   +-- common/                <- shared libs (libcommon, broadcom headers)
-|   +-- notc/                  <- libnotc (minimal C runtime)
-|   +-- tlsf/                  <- libtlsf (memory allocator)
-|
-+-- scripts/
-|   +-- setup-toolchain.sh     <- build VC4 + ARM toolchains (native)
-|   +-- build-firmware.sh      <- standalone build script
-|   +-- flash-sd.sh            <- copy bootcode.bin to SD card
-|   +-- serial-monitor.sh     <- open minicom/screen to UART
-|
-+-- sd-card/
-|   +-- config.txt             <- Pi boot config
-|   +-- cmdline.txt            <- kernel command line
-|
-+-- docs/
-|   +-- JOURNAL.md             <- experiment log (sessions, discoveries, bugs)
-|   +-- register-map.md        <- annotated BCM283x register map (22 bugs fixed)
-|   +-- sdram-init-flow.md     <- SDRAM init / self-refresh sequences
-|
-+-- build/                     <- generated (gitignored)
-+-- toolchain/                 <- generated (gitignored)
-```
+**Code-complete through Phase 5. All objects compile clean under `-Wall -Werror`. Awaiting first hardware boot.**
+
+| Phase | Scope | State |
+|---|---|---|
+| 0 | VC4 toolchain, Docker build, upstream submodule | ✅ done |
+| 1 | Boot-flow tracing, register/clock-tree mapping | ✅ done |
+| 2 | SDRAM self-refresh entry/exit + pattern test | ✅ code-complete (unmeasured) |
+| 3 | VPU scalar register save/restore | ✅ code-complete (unverified on HW) |
+| 4 | GPIO3 wake + VPU `sleep` | ✅ code-complete (unmeasured) |
+| 5 | Full suspend → resume integration | ✅ code-complete (no end-to-end timing yet) |
+| 6 | Linux integration (mailbox suspend trigger, warm-boot) | 🚧 stretch / not started |
+
+Everything from Phase 2 onward is verified by compilation and unit tests only — the current, quiescent, and wake currents, plus end-to-end reliability, remain open until first silicon bring-up.
 
 ---
 
-## Source Files
+## 🔗 References
 
-### Our Additions (`src/`)
-
-| File | Lines | Purpose |
-|------|-------|---------|
-| `suspend.c` | 1240 | Full suspend orchestration: state save, SDRAM self-refresh entry/exit (PLL 3-retry relock, DLL 3-kick restart, ZQ recalibration, 8-pattern memory test), ARM power-gate, GPIO3 wake config, VPU `sleep`, clock gating, and all restore paths |
-| `resume.S` | 306 | VPU assembly: `_save_vpu_regs` (atomic r2-r31 + SP/LR/SR/PC save), `_resume_entry` (magic validation -> PLL relock -> SDRAM exit -> ARM reboot -> register restore -> return) |
-| `state.h` | 216 | `suspend_state_t` struct with magic, version, checksum, stack canary, 32 GP regs, SR/LR/PC, PLL config, GPIO state, IC state, SDRAM config. 12 `_Static_assert` offset checks for asm <-> C agreement |
-| `boot_suspend_hook.c` | 140 | `check_resume_from_suspend()` - early-boot resume path (pre-SDRAM, jumps to resume.S if valid state in SDRAM). `enter_suspend_mode()` - triggers suspend after platform init |
-| `boot_suspend_hook.h` | 17 | Public header + integration instructions for romstage.c |
-
-### Upstream Integration (3-line patch to `romstage.c`)
-
-```diff
-+#include "../../src/boot_suspend_hook.h"
-
- void _main() {
-     pl011_uart_init(115200);
-+    check_resume_from_suspend();  /* if valid suspend state, never returns */
-     ...
-+    enter_suspend_mode();         /* suspend-to-RAM; returns after GPIO3 wake */
-     monitor_start();
- }
-```
+- [librerpi/rpi-open-firmware](https://github.com/librerpi/rpi-open-firmware) — upstream open-source VPU firmware this builds on
+- [itszor/vc4-toolchain](https://github.com/itszor/vc4-toolchain) — `vc4-elf-gcc` cross-compiler
+- [hermanhermitage/videocoreiv](https://github.com/hermanhermitage/videocoreiv) — VideoCore IV ISA docs and register maps
+- [BCM2835 ARM Peripherals](https://www.raspberrypi.org/documentation/hardware/raspberrypi/bcm2835/BCM2835-ARM-Peripherals.pdf) — official peripheral datasheet
+- [Broadcom Patent US20110264902A1](https://patents.google.com/patent/US20110264902A1) — VPU suspend-to-SDRAM technique (expired 2017)
 
 ---
 
-## How It Works
+## 🤝 Contributing
 
-### Suspend Entry
-
-```
-Linux sends suspend trigger (mailbox or custom ioctl)
-  |
-  v
-enter_suspend_mode() [boot_suspend_hook.c]
-  -> suspend_enter() [suspend.c]
-      |
-      +-- 1. Save VPU registers (r6-r24, r27-r31, SP, LR, SR, PC)
-      |      via _save_vpu_regs [resume.S] - assembly avoids prologue clobbering
-      |
-      +-- 2. Save peripheral state
-      |      +-- PLL config (VCO freq, MDIV, post-divider)
-      |      +-- GPIO alt-functions, pull-ups, output levels
-      |      +-- VPU IC0/IC1 interrupt routing
-      |      +-- SDRAM config (MR2, MR3 values)
-      |
-      +-- 3. Power-gate ARM
-      |      PM_PROC = PM_PASSWORD (clears all bits, removes power)
-      |
-      +-- 4. SDRAM self-refresh
-      |      +-- Wait IDLE -> set STBY -> wait SDUP clear
-      |      +-- Gate SDRAM clock (CM_SDCCTL)
-      |      +-- Power-down DDR PLL (APHY registers)
-      |
-      +-- 5. Gate unnecessary clocks & lower VPU clock
-      |
-      +-- 6. Configure GPIO3 wake (rising-edge + VPU IC0)
-      |
-      +-- 7. VPU `sleep` instruction
-             <- CPU halts here (~2-5 mA) <-
-```
-
-### Wake & Resume
-
-```
-GPIO3 rising edge fires IC0 interrupt -> VPU wakes from `sleep`
-  |
-  +-- Verify GPIO3 level (filter spurious wakes)
-  |
-  +-- 1. Restore VPU clock
-  |
-  +-- 2. SDRAM exit self-refresh
-  |      +-- PHY reset
-  |      +-- DDR PLL relock (3 retries with full power-cycle)
-  |      +-- DLL restart with OMAP3-style kick (3 retries)
-  |      +-- Un-gate SDRAM clock
-  |      +-- Clear STBY, re-enable controller, wait SDUP
-  |      +-- ZQ recalibration (JEDEC-mandated)
-  |      |     +-- PVT compensation (DPHY + APHY)
-  |      |     +-- ZQ cal command via MR10
-  |      |     +-- Restore MR2 (RL/WL) + MR3 (IO config)
-  |      +-- 8-pattern memory integrity test
-  |
-  +-- 3. Restore peripheral state (PLLs -> GPIO -> IC0/IC1)
-  |
-  +-- 4. Power-on ARM
-  |      PM_PROC: POWUP -> POWOK -> ISPOW -> MEMREP -> MRDONE -> ISFUNC -> ARMRSTN
-  |      (tries CFG 0,1,2,3 if POWOK fails)
-  |
-  +-- 5. Restore VPU registers + return
-```
+This is an experimental, hardware-dependent project — contributions are welcome but bring-up is bottlenecked on physical Pi Zero 2W access. Open an issue first to discuss scope. See [`docs/JOURNAL.md`](docs/JOURNAL.md) for the current state of experiments before starting.
 
 ---
 
-## QEMU / Cross-Architecture
+## 📄 License
 
-### Verified Platforms
-
-| Host | Method | Status | bootcode.bin |
-|------|--------|--------|--------------|
-| Apple Silicon (arm64) | Docker native | ✅ Works | 109 KB |
-| Apple Silicon (arm64) | Docker + Rosetta 2 (x86_64) | ✅ Works | 102 KB |
-| x86_64 Linux | Docker native | ✅ Works | 102 KB |
-
-The size difference (109 vs 102 KB) is due to different toolchain versions producing slightly different object code.
-
-### Docker on Apple Silicon (arm64 host)
-
-No special setup. Docker Desktop on Apple Silicon runs arm64 Linux containers
-natively with near-native performance:
-
-```bash
-docker build -t rpi-firmware .
-```
-
-**Nested emulation (optional):** You can also build via Rosetta 2 emulation
-to test x86_64 compatibility:
-
-```bash
-# Run x86_64 Debian container via Rosetta 2, then build
-docker run --platform linux/amd64 -v "$(pwd):/src" -w /src debian:bookworm-slim \
-  bash -c "apt-get update && apt-get install -y build-essential git ... && make"
-```
-
-Verified: ARM64 → Rosetta 2 → x86_64 → vc4-elf-gcc → VC4 firmware works.
-
-### Docker on x86_64 (Intel/AMD host)
-
-Works identically - no `--platform` flag needed. Both `vc4-elf-gcc` and
-`arm-none-eabi-gcc` are **cross-compilers**: they run on the host architecture
-and emit code for their respective targets (VideoCore IV / ARM). The Dockerfile
-installs or builds the host-native versions of these compilers.
-
-```bash
-docker build -t rpi-firmware .
-```
-
-### If You Need arm64 Emulation (rare)
-
-If you need to run actual arm64 Docker images on x86_64 (not needed for building
-this firmware, but useful for testing arm64 binaries):
-
-```bash
-# Install QEMU binfmt support (one-time)
-docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
-
-# Now arm64 images work transparently
-docker run --platform linux/arm64 debian:bookworm-slim uname -m
-# -> aarch64
-```
-
-### Native Build on x86_64 Linux
-
-```bash
-sudo apt-get install gcc-arm-none-eabi libnewlib-arm-none-eabi
-./scripts/setup-toolchain.sh    # builds vc4-elf-gcc from source
-make
-```
-
----
-
-## Docs
-
-- **[docs/JOURNAL.md](docs/JOURNAL.md)** - Experiment log. Every session,
-  discovery, bug, and register fix documented chronologically.
-
-- **[docs/register-map.md](docs/register-map.md)** - Annotated BCM2835/BCM2710
-  register map: GPIO, VPU IC0, SDRAM controller, clock manager, SDRAM PHY
-  (analog + digital), power management, ARM control block. All addresses
-  verified against Broadcom auto-generated headers. 22 bugs found and fixed.
-
-- **[docs/sdram-init-flow.md](docs/sdram-init-flow.md)** - Step-by-step
-  walkthrough of the SDRAM init from upstream `sdram.c`, annotated with what
-  self-refresh exit needs vs. cold boot. Full entry/exit sequences with retry logic.
-
----
-
-## References
-
-- [librerpi/rpi-open-firmware](https://github.com/librerpi/rpi-open-firmware) - upstream open-source VPU firmware
-- [itszor/vc4-toolchain](https://github.com/itszor/vc4-toolchain) - VC4 GCC cross-compiler
-- [hermanhermitage/videocoreiv](https://github.com/hermanhermitage/videocoreiv) - VPU ISA docs and register maps
-- [BCM2835 ARM Peripherals](https://www.raspberrypi.org/documentation/hardware/raspberrypi/bcm2835/BCM2835-ARM-Peripherals.pdf) - official peripheral datasheet
-- [Broadcom Patent US20110264902A1](https://patents.google.com/patent/US20110264902A1) - VPU suspend-to-SDRAM technique (expired 2017)
-- [VideoCore IV 3D Architecture Guide](https://docs.broadcom.com/docs/12358545) - QPU reference
-
-## License
-
-Our additions (`src/`): **GPLv2+** (matching upstream rpi-open-firmware).
-
-Broadcom headers in `upstream/common/broadcom/`: **3-Clause BSD**.
+There is **no `LICENSE` file** at the repository root. By their own headers, the files in [`src/`](src/) are **GPL-2.0-or-later**, derived from rpi-open-firmware. The Broadcom headers vendored under `upstream/common/broadcom/` are **BSD-3-Clause**. Add a top-level `LICENSE` before redistributing.
